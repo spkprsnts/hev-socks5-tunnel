@@ -236,6 +236,36 @@ tcp_pcb_set_gso (struct tcp_pcb *pcb)
     pcb->mss = n * pcb->gso_mss;
 }
 
+static HevSocks5TunnelFilter connection_filter;
+
+void
+hev_socks5_tunnel_set_filter (HevSocks5TunnelFilter filter)
+{
+    WRITE_ONCE (connection_filter, filter);
+}
+
+static int
+hev_socks5_tunnel_filter (int proto, const ip_addr_t *src, u16_t src_port,
+                          const ip_addr_t *dst, u16_t dst_port)
+{
+    HevSocks5TunnelFilter filter = READ_ONCE (connection_filter);
+
+    if (!filter)
+        return 1;
+
+    if (IP_IS_V4 (src) && IP_IS_V4 (dst))
+        return filter (proto, (const unsigned char *)&ip_2_ip4 (src)->addr, 4,
+                       src_port, (const unsigned char *)&ip_2_ip4 (dst)->addr,
+                       dst_port);
+
+    if (IP_IS_V6 (src) && IP_IS_V6 (dst))
+        return filter (proto, (const unsigned char *)ip_2_ip6 (src)->addr, 16,
+                       src_port, (const unsigned char *)ip_2_ip6 (dst)->addr,
+                       dst_port);
+
+    return 0;
+}
+
 static err_t
 tcp_accept_handler (void *arg, struct tcp_pcb *pcb, err_t err)
 {
@@ -248,6 +278,12 @@ tcp_accept_handler (void *arg, struct tcp_pcb *pcb, err_t err)
         return err;
 
     if (!READ_ONCE (run))
+        return ERR_RST;
+
+    /* The peer is remote_ip, what it dialed is local_ip (PRETEND_TCP). */
+    if (!hev_socks5_tunnel_filter (IP_PROTO_TCP, &pcb->remote_ip,
+                                   pcb->remote_port, &pcb->local_ip,
+                                   pcb->local_port))
         return ERR_RST;
 
     /*
@@ -344,6 +380,13 @@ udp_recv_handler (void *arg, struct udp_pcb *pcb, struct pbuf *p,
             udp_recv (pcb, dns_recv_handler, dns);
             return;
         }
+    }
+
+    /* The new pcb is connected to the peer, addr is what it sent to. */
+    if (!hev_socks5_tunnel_filter (IP_PROTO_UDP, &pcb->remote_ip,
+                                   pcb->remote_port, addr, port)) {
+        udp_recv (pcb, udp_drop_handler, NULL);
+        return;
     }
 
     /* As for TCP, the session can't be destroyed here. */

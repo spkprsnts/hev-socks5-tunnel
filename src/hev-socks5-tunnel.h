@@ -23,4 +23,16 @@ void hev_socks5_tunnel_stats (size_t *tx_packets, size_t *tx_bytes,
 
 void hev_socks5_tunnel_update_session (HevListNode *node);
 
+/*
+ * Decides whether a new TCP connection or UDP flow from the tunnel may be
+ * relayed: src is the peer on the tunnel side, dst what it dialed. Addresses
+ * are in network byte order, alen is 4 or 16 for both. Zero drops the flow.
+ * Called on the tunnel thread, before the session is created.
+ */
+typedef int (*HevSocks5TunnelFilter) (int proto, const unsigned char *src,
+                                      int alen, int src_port,
+                                      const unsigned char *dst, int dst_port);
+
+void hev_socks5_tunnel_set_filter (HevSocks5TunnelFilter filter);
+
 #endif /* __HEV_SOCKS5_TUNNEL_H__ */
