@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "hev-main.h"
+#include "hev-socks5-tunnel.h"
 
 #include "hev-jni.h"
 
@@ -64,10 +65,162 @@ static JNINativeMethod native_methods[] = {
     { "TProxyGetStats", "()[J", (void *)native_get_stats },
 };
 
+/* static boolean checkConnection(int proto, byte[] src, int srcPort,
+ *                                byte[] dst, int dstPort), if the class has it */
+static jclass filter_class;
+static jmethodID filter_method;
+
 static void
 detach_current_thread (void *env)
 {
     (*java_vm)->DetachCurrentThread (java_vm);
+}
+
+/*
+ * The filter is called from lwIP on a task's own stack, which ART doesn't know
+ * as the thread's stack - calling into Java from there is unsafe. A thread of
+ * its own makes the call while the tunnel thread waits for the answer.
+ */
+typedef struct _FilterRequest FilterRequest;
+
+struct _FilterRequest
+{
+    int proto;
+    int alen;
+    int src_port;
+    int dst_port;
+    int result;
+    int done;
+    unsigned char src[16];
+    unsigned char dst[16];
+};
+
+static pthread_mutex_t filter_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t filter_cond = PTHREAD_COND_INITIALIZER;
+static pthread_once_t filter_once = PTHREAD_ONCE_INIT;
+static FilterRequest *filter_request;
+static int filter_thread_ok;
+
+static jbyteArray
+new_byte_array (JNIEnv *env, const unsigned char *data, int len)
+{
+    jbyteArray array = (*env)->NewByteArray (env, len);
+
+    if (array)
+        (*env)->SetByteArrayRegion (env, array, 0, len, (const jbyte *)data);
+
+    return array;
+}
+
+static int
+call_filter (JNIEnv *env, FilterRequest *req)
+{
+    jbyteArray src_array, dst_array;
+    jboolean allowed = JNI_FALSE;
+
+    src_array = new_byte_array (env, req->src, req->alen);
+    dst_array = new_byte_array (env, req->dst, req->alen);
+    if (src_array && dst_array)
+        allowed = (*env)->CallStaticBooleanMethod (
+            env, filter_class, filter_method, req->proto, src_array,
+            req->src_port, dst_array, req->dst_port);
+
+    if ((*env)->ExceptionCheck (env)) {
+        (*env)->ExceptionClear (env);
+        allowed = JNI_FALSE;
+    }
+
+    if (src_array)
+        (*env)->DeleteLocalRef (env, src_array);
+    if (dst_array)
+        (*env)->DeleteLocalRef (env, dst_array);
+
+    return allowed == JNI_TRUE;
+}
+
+static void *
+filter_thread_handler (void *data)
+{
+    JNIEnv *env = NULL;
+
+    pthread_mutex_lock (&filter_mutex);
+    if ((*java_vm)->AttachCurrentThreadAsDaemon (java_vm, &env, NULL) !=
+        JNI_OK) {
+        filter_thread_ok = 0;
+        pthread_cond_broadcast (&filter_cond);
+        pthread_mutex_unlock (&filter_mutex);
+        return NULL;
+    }
+
+    for (;;) {
+        FilterRequest *req;
+        int result;
+
+        while (!filter_request || filter_request->done)
+            pthread_cond_wait (&filter_cond, &filter_mutex);
+
+        req = filter_request;
+        pthread_mutex_unlock (&filter_mutex);
+        result = call_filter (env, req);
+        pthread_mutex_lock (&filter_mutex);
+
+        req->result = result;
+        req->done = 1;
+        pthread_cond_broadcast (&filter_cond);
+    }
+
+    return NULL;
+}
+
+static void
+start_filter_thread (void)
+{
+    pthread_t thread;
+
+    filter_thread_ok = 1;
+    if (pthread_create (&thread, NULL, filter_thread_handler, NULL) != 0) {
+        filter_thread_ok = 0;
+        return;
+    }
+    pthread_detach (thread);
+}
+
+/* Fails closed: a flow that couldn't be checked is dropped. */
+static int
+jni_filter_connection (int proto, const unsigned char *src, int alen,
+                       int src_port, const unsigned char *dst, int dst_port)
+{
+    FilterRequest req = { 0 };
+    int result = 0;
+
+    if (alen > (int)sizeof (req.src))
+        return 0;
+
+    req.proto = proto;
+    req.alen = alen;
+    req.src_port = src_port;
+    req.dst_port = dst_port;
+    memcpy (req.src, src, alen);
+    memcpy (req.dst, dst, alen);
+
+    pthread_once (&filter_once, start_filter_thread);
+
+    pthread_mutex_lock (&filter_mutex);
+    while (filter_thread_ok && filter_request)
+        pthread_cond_wait (&filter_cond, &filter_mutex);
+
+    if (filter_thread_ok) {
+        filter_request = &req;
+        pthread_cond_broadcast (&filter_cond);
+        while (filter_thread_ok && !req.done)
+            pthread_cond_wait (&filter_cond, &filter_mutex);
+        filter_request = NULL;
+        pthread_cond_broadcast (&filter_cond);
+        result = req.done && req.result;
+    }
+    pthread_mutex_unlock (&filter_mutex);
+
+    return result;
 }
 
 jint
@@ -87,12 +240,25 @@ JNI_OnLoad (JavaVM *vm, void *reserved)
         return JNI_ERR;
     res = (*env)->RegisterNatives (env, klass, native_methods,
                                    N_ELEMENTS (native_methods));
-    (*env)->DeleteLocalRef (env, klass);
-    if (res < 0)
+    if (res < 0) {
+        (*env)->DeleteLocalRef (env, klass);
         return JNI_ERR;
+    }
+
+    /* Looked up here: the tunnel thread's FindClass can't see app classes. */
+    filter_method = (*env)->GetStaticMethodID (env, klass, "checkConnection",
+                                               "(I[BI[BI)Z");
+    if (filter_method)
+        filter_class = (*env)->NewGlobalRef (env, klass);
+    else
+        (*env)->ExceptionClear (env);
+    (*env)->DeleteLocalRef (env, klass);
 
     pthread_key_create (&current_jni_env, detach_current_thread);
     pthread_mutex_init (&mutex, NULL);
+
+    if (filter_class)
+        hev_socks5_tunnel_set_filter (jni_filter_connection);
 
     return JNI_VERSION_1_4;
 }
